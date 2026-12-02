@@ -228,12 +228,41 @@ if command -v vulkaninfo >/dev/null 2>&1; then
 else
   note "vulkan-tools not installed: the driver itself is not tested (apt-get install vulkan-tools)"
 fi
-ICD32=$(ls /usr/lib/i386-linux-gnu/libvulkan_*.so /usr/lib/i386-linux-gnu/libGLX_nvidia.so.0 2>/dev/null |
-        xargs -r -n1 basename | paste -sd' ')
-if [ -n "$ICD32" ]; then
-  ok "32-bit Vulkan ICD: $ICD32"
+ICD32=$(ls /usr/lib/i386-linux-gnu/libvulkan_*.so 2>/dev/null | xargs -r -n1 basename |
+        sed 's/^libvulkan_//;s/\.so$//' | paste -sd,)
+NV64=$(dpkg -l 'libnvidia-gl-*' 2>/dev/null |
+       awk '/^ii/{split($2,a,":"); if (a[2]!="i386") {print a[1]; exit}}')
+[ -e /usr/lib/i386-linux-gnu/libGLX_nvidia.so.0 ] && ICD32="${ICD32:+$ICD32,}nvidia"
+if [ ! -d /usr/lib/i386-linux-gnu ]; then
+  bad "no /usr/lib/i386-linux-gnu - i386 multiarch is not enabled, re-run this installer"
+elif [ -z "$ICD32" ]; then
+  bad "no 32-bit Vulkan ICD at all - sudo apt-get install -y mesa-vulkan-drivers:i386, then re-run"
 else
-  bad "no 32-bit Vulkan ICD in /usr/lib/i386-linux-gnu - install mesa-vulkan-drivers:i386 (NVIDIA: libnvidia-gl-<version>:i386), then re-run"
+  ok "32-bit Vulkan ICD: $ICD32"
+fi
+# Ubuntu's nvidia-driver-* meta does not pull the 32-bit multilib set (Pop!_OS's does: its
+# nvidia-driver-595 depends on ten :i386 packages), so an NVIDIA box can have a working 64-bit driver
+# and zero devices for a 32-bit process. Same version, one extra package.
+if [ -n "$NV64" ] && ! printf '%s' ",$ICD32," | grep -q ',nvidia,'; then
+  if [ -n "$SUDO" ] && $SUDO apt-get install -y --no-install-recommends "$NV64:i386" >/dev/null 2>&1; then
+    ok "32-bit NVIDIA ICD installed: $NV64:i386"
+  else
+    bad "NVIDIA driver is 64-bit only - sudo apt-get install -y $NV64:i386"
+  fi
+fi
+
+# Which GPU to use is a run-time switch, not a package: run_hymnro.sh --gpu keeps one vendor's Vulkan
+# ICD visible and records HYMNRO_GPU in the config. Say what is on this machine so it is not guesswork.
+GPU_CARDS=''
+for c in /sys/class/drm/card[0-9]*; do
+  n=${c##*/}; case "${n#card}" in ''|*[!0-9]*) continue ;; esac
+  dr=$(basename "$(readlink -f "$c/device/driver" 2>/dev/null)" 2>/dev/null)
+  if [ -n "$dr" ] && [ "$dr" != driver ]; then GPU_CARDS="$GPU_CARDS $n=$dr"; fi
+done
+if [ "$(printf '%s\n' $GPU_CARDS | grep -c .)" -gt 1 ]; then
+  note "GPU: $GPU_CARDS - two cards, so pick the one HymnRO uses:  ./run_hymnro.sh --gpu nvidia|amd|intel"
+elif [ -n "$GPU_CARDS" ]; then
+  note "GPU: one card ($GPU_CARDS), nothing to select"
 fi
 
 # umu-launcher is the only thing that starts Wine here.
@@ -614,6 +643,9 @@ HYMNRO_LAUNCHER_PFX=$PFX/launcher
 HYMNRO_WV2_FOLDER='$WV2_WIN'
 HYMNRO_RELAY=$RELAY
 HYMNRO_UMU=$UMU
+# GPU for HymnRO: auto (DXVK chooses) or nvidia / amd / intel / llvmpipe.
+# Cards on this machine:$GPU_CARDS   same value from the command line: ./run_hymnro.sh --gpu nvidia
+HYMNRO_GPU=auto
 EOF
 ok "$CONF"
 {

@@ -9,7 +9,8 @@ Nothing is patched, injected or preloaded. The launcher is driven exactly the wa
 drives it, and the one piece of information the game needs from it (the SSO launch token) is read
 from `/proc` the way any process inspector would read it.
 
-* Verified working: 2026-12-01, Pop!_OS 24.04 (Ubuntu 24.04 family), X11/XWayland, NVIDIA + AMD GPU.
+* Verified working: 2026-12-01, Pop!_OS 24.04 (Ubuntu 24.04 family), X11/XWayland, hybrid GPU
+  (`card0=nvidia` dGPU + `card1=i915` iGPU).
 * Measurement notes: [`hymnro-webview2-notes.md`](hymnro-webview2-notes.md) — per-build rendering
   measurements, WebView2 runtime acquisition facts, Proton/umu plumbing that cost time.
 
@@ -133,6 +134,7 @@ the game window appears (`HymnRO: Requiem of Dreams`).
 | Command | What it does |
 |---|---|
 | `run_hymnro.sh --check` | preflight report: runners + wine versions, prefixes, WebView2 files and env, appcompat pins **in each prefix**, ntsync, GPU, which measurement path `--render-test` will use. A Wine 11 client is reported as a failure and `play` refuses to start. Starts nothing |
+| `run_hymnro.sh --gpu list\|auto\|nvidia\|amd\|intel\|llvmpipe` | which GPU HymnRO gets on a multi-GPU box: writes `HYMNRO_GPU=` into the config and exports `VK_LOADER_DRIVERS_SELECT` for every launch, so only that vendor's Vulkan ICD is visible to DXVK. Refuses a choice that leaves zero devices; `nvidia` also sets `__NV_PRIME_RENDER_OFFLOAD=1` and `__GLX_VENDOR_LIBRARY_NAME=nvidia` |
 | `run_hymnro.sh --ui` | launcher window only (login, `SETUP`, news, `Run`) |
 | `run_hymnro.sh --patch` | update only: runs the patcher, watches `HymnPatch.log`, tears the Wine tree down when the log settles |
 | `run_hymnro.sh --client FILE` | replay a launch the relay already captured (`FILE` holds `token userid`, token shredded after reading). Not a login shortcut — the patcher is the only source of a token |
@@ -266,6 +268,46 @@ NVIDIA's `libGLX_nvidia.so.0` from `libnvidia-gl-<version>:i386`). A 64-bit-only
 `vulkaninfo --summary` and still dies at startup with `dxvk::DxvkError`. `run_hymnro.sh --check` prints
 both halves: `vulkan 32-bit ICD: …` and, when `vulkan-tools` is installed, `vulkan device: …`.
 
+What that means per GPU, and what the installer covers:
+
+| GPU | 32-bit Vulkan driver | after the installer |
+|---|---|---|
+| AMD GPU, AMD APU iGPU | `mesa-vulkan-drivers:i386` → `libvulkan_radeon.so` | installed |
+| Intel GPU, Intel iGPU (Battlemage also gets `libvulkan_intel_hasvk.so`) | `mesa-vulkan-drivers:i386` → `libvulkan_intel.so` | installed |
+| no usable driver / broken driver (software fallback) | `mesa-vulkan-drivers:i386` → `libvulkan_lvp.so` (llvmpipe) | installed, playable but slow |
+| NVIDIA | `libnvidia-gl-<version>:i386` → `libGLX_nvidia.so.0`; the driver name is versioned, so it cannot sit in a fixed package list | the installer detects the installed `libnvidia-gl-*` and installs that exact `:i386` package; without `sudo` it prints the command |
+| hybrid (iGPU + dGPU) | both of the above | both are covered, but **which** device DXVK opens is separate — pin it with `export DXVK_FILTER_DEVICE_NAME="NVIDIA GeForce …"` (plus `__NV_PRIME_RENDER_OFFLOAD=1`, `__GLX_VENDOR_LIBRARY_NAME=nvidia`) in `~/.config/hymnro/linux.env` |
+
+`run_hymnro.sh --check` names the driver bound to each card (`gpu /dev/dri: card0=nvidia card1=i915
+render=renderD128,renderD129`), then lists the 32-bit ICDs and, on NVIDIA, calls out a 64-bit-only driver
+by the exact package to install. On Ubuntu the NVIDIA driver meta package does **not** pull the `:i386`
+multilib set (verified: `nvidia-driver-550` in noble declares no `:i386` dependency, while
+`libnvidia-gl-550` does exist for i386) — Pop!_OS's does, which is why this never shows up here.
+
+### Choosing the GPU
+
+On more than one card, `run_hymnro.sh --gpu <vendor>` decides which one DXVK opens: it records
+`HYMNRO_GPU=` in `~/.config/hymnro/linux.env` and exports `VK_LOADER_DRIVERS_SELECT`, which the Vulkan
+loader reads in every Wine process — client and patcher both, 32-bit and 64-bit. Measured on this
+hybrid box (`card0=nvidia`, `card1=i915`, panel on `card1-eDP-1`):
+
+```
+no filter                                devices=3
+VK_LOADER_DRIVERS_SELECT='*nvidia*'      devices=1
+VK_LOADER_DRIVERS_SELECT='*intel*'       devices=1
+VK_LOADER_DRIVERS_SELECT='*radeon*'      devices=0
+VK_LOADER_DRIVERS_SELECT='*GeForce*'     devices=0
+```
+
+The pattern is matched against the ICD **library** name, never the device label — hence `*nvidia*` and
+not `*GeForce*` — and the fourth line is why `--gpu` re-probes `vulkaninfo --summary` before accepting:
+a wrong guess is the same zero-device state as a missing driver, and DXVK reports both as a bare
+`dxvk::DxvkError`. `--gpu list` prints each vendor with the device count it would leave. `--check`
+names the driver bound to each card, whether a 32-bit Vulkan driver exists for it (nouveau has none on
+Ubuntu, in either arch), which card owns the connected output, and the effective pin. Nothing here
+changes the desktop: `prime-select`, `system76-power graphics` and the BIOS mux are outside this setup,
+and on a hybrid laptop a dGPU render is still copied to the iGPU that drives the panel.
+
 Inside the prefixes: **nothing else**. No `.NET`, no VC++ redistributables, no winetricks verbs,
 no DirectX install — the launcher is self-contained, the client ships its own `D3DX9_43.dll`, and
 DXVK comes with the Proton build.
@@ -308,7 +350,7 @@ umu keeps its own state: `~/.local/share/umu` (`steamrt3`, `steamrt4`, `umu-shim
 | Symptom | Cause / fix |
 |---|---|
 | launcher window exists but is a flat navy/blank panel | the page is a **local** file (`%TEMP%\HymnROPatcher_Main_Skin\index.html`), so this is not a website failing to load — the window has no content. Measured 2026-12-01: the 900×600 launcher window is `IsViewable` and fully opaque but its pixels are one flat colour (`#153454`, 55-64 distinct colours in 540 000 px) on **both** the Wine 11 and the Wine 10 build, and the patch phase itself runs normally (`HymnPatch.log` advances). Not solved: see [Known limits](#known-limits) |
-| `terminate called after throwing an instance of 'dxvk::DxvkError'` — the patcher opens and closes immediately, no window | DXVK got no Vulkan device. `run_hymnro.sh --check` now separates the two causes: `vulkan 32-bit ICD: …` (empty on a fresh install — fix with `sudo apt-get install -y mesa-vulkan-drivers:i386`, or `libnvidia-gl-<version>:i386` on NVIDIA) and `vulkan device: …` (missing driver — check the GPU driver, and the lines above the throw in `~/.local/share/hymnro/logs/patcher.log`). Temporary way past it for the *patcher* only: `PROTON_USE_WINED3D=1 ./run_hymnro.sh --ui` (OpenGL path, no Vulkan; honoured by both runners) |
+| `terminate called after throwing an instance of 'dxvk::DxvkError'` — the patcher opens and closes immediately, no window | DXVK got no Vulkan device. `run_hymnro.sh --check` separates the causes: `vulkan 32-bit ICD: …` (empty on a fresh install — fixed by re-running the installer, which now installs `mesa-vulkan-drivers:i386`; on NVIDIA also `libnvidia-gl-<version>:i386`), `gpu cardN=driver 32-bit Vulkan driver …` (a driver with no 32-bit Vulkan build behind it, such as nouveau), and `vulkan device: …` (no driver answering, or the wrong GPU on a hybrid box). `~/.config/hymnro/linux.env` is `source`d by `run_hymnro.sh`, so `export` lines there reach the game: `export DXVK_LOG_LEVEL=info` makes DXVK log its own reason (verified: `info: DXVK: v2.7.1…` appears in `logs/patcher.log`). On a hybrid box, `./run_hymnro.sh --gpu nvidia` is the supported way to pin the card — see [Choosing the GPU](#choosing-the-gpu); the manual equivalent is `export DXVK_FILTER_DEVICE_NAME="NVIDIA"` plus `__NV_PRIME_RENDER_OFFLOAD=1` and `__GLX_VENDOR_LIBRARY_NAME=nvidia`. Temporary way past it for the *patcher* only: `PROTON_USE_WINED3D=1 ./run_hymnro.sh --ui` (OpenGL path, no Vulkan; honoured by both runners) |
 | dialog: `Microsoft.Web.WebView2.Core.WebView2RuntimeNotFoundException` | runtime missing in the **launcher** prefix, or `x86/EBWebView` absent (32-bit launcher). Re-run the installer with `--webview2-dir` |
 | `Prefix has an invalid version` | a prefix was opened by a different Proton build — one prefix per build, use `$HYMNRO_STATE/pfx/{client,launcher}` |
 | `A debugger has been found running in your system.` then client exits | that build is rejected by GEPard; put the client on GE-Proton 10-22 (`--gepard-test <dir>` to check a candidate) |

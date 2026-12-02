@@ -10,6 +10,13 @@
 #   ./run_hymnro.sh --client FILE   replay a captured launch: FILE holds "token userid", i.e. the
 #                                    token the patcher produced - it is the only source of one
 #   ./run_hymnro.sh --check         preflight report, starts nothing
+#   ./run_hymnro.sh --gpu VENDOR    which GPU HymnRO gets: list | auto | nvidia | amd | intel | llvmpipe.
+#                                   Saved in the config and exported for every launch as
+#                                   VK_LOADER_DRIVERS_SELECT, which the Vulkan loader reads inside each
+#                                   Wine process. The pattern matches the ICD *library* name, never the
+#                                   device label (measured: '*nvidia*' leaves 1 device, '*GeForce*' 0),
+#                                   and a choice that would leave no device at all is refused rather
+#                                   than surfacing later as a bare dxvk::DxvkError.
 #   ./run_hymnro.sh --reset-profile  park the launcher's WebView2 (Chromium) profile - the cheap way
 #                                   out of a launcher window that stays a flat panel. Login survives.
 #   ./run_hymnro.sh --gepard-test DIR
@@ -58,6 +65,10 @@ WV2_FOLDER=${HYMNRO_WV2_FOLDER:-}
 RELAY=${HYMNRO_RELAY:-1}
 MODE=play
 DEVTOOLS_ARGS=""
+GPU=${HYMNRO_GPU:-auto}   # whose Vulkan ICD stays visible; --gpu or the config sets it
+GPU_SET=0                 # --gpu given: persist it in $CONF once it validates
+GPU_QUIET=0               # --check reports the pin itself
+GPUBAD=0                  # the configured pin leaves no Vulkan device
 MEASURER=''    # what --render-test measures with; set by pick_measurer
 PFX_JOBS=''    # pids of the backgrounded pfx_run launches; kill_pfx ends these too
 
@@ -79,7 +90,8 @@ while [ $# -gt 0 ]; do
     --ui)         MODE=ui ;;
     --patch)      MODE=patch ;;
     --client)     MODE=client; tokenfile=$2; shift ;;
-    --check)      MODE=check ;;
+    --check)      MODE=check; GPU_QUIET=1 ;;
+    --gpu)        GPU=${2:?usage: --gpu list|auto|nvidia|amd|intel|llvmpipe}; GPU_SET=1; shift ;;
     --reset-profile) MODE=resetprofile ;;
     --gepard-test) MODE=gepard; cand=${2:?usage: --gepard-test <proton-dir>}; shift ;;
     --render-test) MODE=render; cand=${2:?usage: --render-test <proton-dir>}; shift ;;
@@ -91,6 +103,89 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+# ------------------------------------------------------------------ GPU selection
+# One vendor's Vulkan ICD stays visible when a vendor is named: the exports are read by the loader
+# inside every Wine process, including inside pressure-vessel (measured, the other direction:
+# VK_LOADER_DRIVERS_DISABLE='*' turned a live client into a process that died by t=20).
+gpu_cards() { # gpu_cards -> " card0=nvidia card1=i915": the kernel driver bound to each card
+  local c n dr out=''
+  for c in /sys/class/drm/card[0-9]*; do
+    n=${c##*/}; case "${n#card}" in ''|*[!0-9]*) continue ;; esac
+    dr=$(basename "$(readlink -f "$c/device/driver" 2>/dev/null)" 2>/dev/null)
+    if [ -n "$dr" ] && [ "$dr" != driver ]; then out="$out $n=$dr"; fi
+  done
+  printf '%s' "$out"
+}
+gpu_panel() { # gpu_panel -> connector that reports "connected" (the card the display hangs off)
+  local x
+  for x in /sys/class/drm/card[0-9]*-*; do
+    if [ "$(cat "$x/status" 2>/dev/null)" = connected ]; then printf '%s' "${x##*/}"; return 0; fi
+  done
+  return 1
+}
+gpu_pattern() { # gpu_pattern <vendor> -> loader pattern, nothing when the name is unknown
+  case "$1" in
+    nvidia) printf '*nvidia*' ;;
+    amd|radeon|amdgpu) printf '*radeon*' ;;
+    intel) printf '*intel*' ;;
+    llvmpipe|software|lvp) printf '*lvp*' ;;
+    *) return 1 ;;
+  esac
+}
+gpu_devices() { # gpu_devices <pattern> -> how many Vulkan devices that pattern leaves visible.
+# grep exits non-zero when it counted zero, and the caller reads that "0" as a real answer, so the
+# status is set here instead of leaking out of the pipeline.
+  VK_LOADER_DRIVERS_SELECT="$1" vulkaninfo --summary 2>/dev/null | grep -c deviceName
+  return 0
+}
+gpu_save() { # gpu_save - rewrite HYMNRO_GPU in $CONF, appending when it is not there
+  local tmp; tmp=$(mktemp)
+  if awk -v v="$GPU" '/^HYMNRO_GPU=/{if(!d){print "HYMNRO_GPU=" v; d=1} next}
+                      {print} END{if(!d) print "HYMNRO_GPU=" v}' "$CONF" > "$tmp"; then
+    mv "$tmp" "$CONF"; echo "  saved     HYMNRO_GPU=$GPU in $CONF"
+  else
+    rm -f "$tmp"; echo "cannot rewrite $CONF" >&2; return 1
+  fi
+}
+gpu_pin() { # gpu_pin - export the selection; refuse one that would leave no Vulkan device
+  local pat n
+  case "$GPU" in auto|''|none) return 0 ;; esac
+  pat=$(gpu_pattern "$GPU") ||
+    { echo "unknown GPU '$GPU'. Options: auto nvidia amd intel llvmpipe (see --gpu list)"; return 1; }
+  if command -v vulkaninfo >/dev/null 2>&1; then
+    n=$(gpu_devices "$pat"); n=${n:-0}
+    if [ "$n" -lt 1 ]; then
+      echo "HYMNRO_GPU=$GPU leaves no Vulkan device: $pat gives 0 devices (ICD not installed, or no card behind it)."
+      echo "devices with no pin: $(vulkaninfo --summary 2>/dev/null |
+        sed -n 's/.*deviceName[^A-Za-z0-9]*//p' | paste -sd,)"
+      echo "cards here:$(gpu_cards)   options: ./run_hymnro.sh --gpu list"
+      return 1
+    fi
+    [ "$GPU_QUIET" = 1 ] || echo "  gpu       pinned to $GPU ($pat, $n device)"
+  else
+    [ "$GPU_QUIET" = 1 ] ||
+      echo "  gpu       pinned to $GPU ($pat) - not verified: vulkan-tools is not installed, so the device count is unchecked"
+  fi
+  export VK_LOADER_DRIVERS_SELECT="$pat"
+  # GLX/PRIME does not change what DXVK enumerates; it moves GL and the compositor, which a hybrid box
+  # that just picked its dGPU wants on that card too.
+  [ "$GPU" = nvidia ] && export __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia
+  return 0
+}
+if [ "$GPU" = list ]; then
+  echo "cards:$(gpu_cards)"
+  lp=$(gpu_panel || true); [ -n "${lp:-}" ] && echo "  connected output: $lp"
+  for v in nvidia amd intel llvmpipe; do
+    p=$(gpu_pattern "$v")
+    d=$(command -v vulkaninfo >/dev/null 2>&1 && gpu_devices "$p" || echo '?')
+    printf '  %-9s VK_LOADER_DRIVERS_SELECT=%-9s devices=%s\n' "$v" "$p" "$d"
+  done
+  echo "auto = no filter (DXVK chooses). Set one with ./run_hymnro.sh --gpu <name>; it is saved in $CONF"
+  exit 0
+fi
+gpu_pin || { GPUBAD=1; [ "$MODE" = check ] || exit 1; }
+[ "$GPU_SET" = 1 ] && gpu_save
 
 [ -n "$DEVTOOLS_ARGS" ] &&
   echo "patcher Chromium on http://127.0.0.1:${HYMNRO_DEVTOOLS_PORT:-9222}/ (chrome://inspect)"
@@ -193,7 +288,7 @@ kill_pfx() { # kill_pfx <proton-dir> <prefix-root> - tear down the wine session 
 
 # ------------------------------------------------------------------ preflight
 check() {
-  local fail=0 r p seen pp rp n prev vi
+  local fail=0 r p seen pp rp n prev vi cards kv want pat pn
   seen=''
   for r in "$CLIENT_RUNNER" "$LAUNCHER_RUNNER"; do
     case " $seen " in *" $r "*) continue ;; esac      # one build for both stages: list it once
@@ -262,17 +357,62 @@ check() {
     fi
   done
   [ -e /dev/ntsync ] && echo "  ntsync    /dev/ntsync present" || echo "  ntsync    absent (fine)"
-  if [ -e /dev/dri ]; then echo "  gpu       /dev/dri present: $(ls /dev/dri | tr '\n' ' ')"; else echo "  gpu       no /dev/dri"; fail=1; fi
-  # DXVK is loaded inside a 32-bit process (both the client and the patcher are 32-bit), so a 32-bit
-  # Vulkan ICD is as necessary as /dev/dri: without one the launch dies with 'dxvk::DxvkError' before
-  # any window appears. 64-bit-only Vulkan looks fine to vulkaninfo and still fails here.
+  cards=$(gpu_cards)
+  if [ -e /dev/dri ]; then
+    echo "  gpu       /dev/dri:$cards render=$(ls /dev/dri/renderD* 2>/dev/null | xargs -r -n1 basename | paste -sd,)"
+    pn=$(gpu_panel || true)
+    if [ -n "${pn:-}" ]; then
+      printf '  gpu       %s is the connected output, so a render on the other card is copied to it\n' "${pn%%-*}"
+    fi
+    # Each ICD manifest names a bare soname, so a driver built 64-bit-only reads as a manifest the
+    # 32-bit process silently cannot load (seen here: nouveau_icd.json with no libvulkan_nouveau.so
+    # for i386). Worth reporting only for a driver actually bound to a card on this machine.
+    for kv in $cards; do
+      want=''
+      case "${kv#*=}" in
+        nvidia) want='libGLX_nvidia.so.0' ;; amdgpu) want='libvulkan_radeon.so' ;;
+        i915|xe) want='libvulkan_intel.so' ;; nouveau) want='libvulkan_nouveau.so' ;;
+      esac
+      [ -n "$want" ] || continue
+      if [ -e "/usr/lib/i386-linux-gnu/$want" ]; then
+        printf '  gpu       %-16s 32-bit Vulkan driver %s\n' "$kv" "$want"
+      else
+        printf '  gpu       %-16s no 32-bit Vulkan driver (%s absent) - llvmpipe is the fallback\n' "$kv" "$want"
+      fi
+    done
+    pat=$(gpu_pattern "$GPU" || true)
+    if [ "${GPUBAD:-0}" = 1 ]; then
+      if [ -n "$pat" ]; then
+        printf '  gpu       HYMNRO_GPU=%s leaves no Vulkan device (see above)\n' "$GPU"
+      else
+        printf '  gpu       HYMNRO_GPU=%s is not a vendor (auto nvidia amd intel llvmpipe)\n' "$GPU"
+      fi
+      fail=1
+    elif [ -n "$pat" ]; then
+      printf '  gpu       pinned to %s (VK_LOADER_DRIVERS_SELECT=%s)\n' "$GPU" "$pat"
+    else
+      printf '  gpu       no pin (%s): DXVK chooses the device\n' "${GPU:-auto}"
+    fi
+  else echo "  gpu       no /dev/dri"; fail=1; fi
+  # Both executables are 32-bit, so the 32-bit loader needs a driver of its own: mesa (radv, lvp,
+  # intel, hasvk) from mesa-vulkan-drivers:i386, or NVIDIA's libGLX_nvidia.so.0 from
+  # libnvidia-gl-<ver>:i386. The json files in /usr/share/vulkan/icd.d name a bare soname, so a
+  # 64-bit-only stack lists the ICD and still gives the 32-bit process zero devices.
   if [ ! -d /usr/lib/i386-linux-gnu ]; then
     echo "  vulkan    no /usr/lib/i386-linux-gnu (dpkg --add-architecture i386 is required)"; fail=1
   else
-    icd32=$(ls /usr/lib/i386-linux-gnu/libvulkan_*.so /usr/lib/i386-linux-gnu/libGLX_nvidia.so.0 2>/dev/null |
-            xargs -r -n1 basename | paste -sd' ')
-    if [ -n "$icd32" ]; then echo "  vulkan    32-bit ICD: $icd32"
-    else echo "  vulkan    NO 32-bit ICD - DXVK throws dxvk::DxvkError; install mesa-vulkan-drivers:i386 (NVIDIA: libnvidia-gl-<ver>:i386)"; fail=1; fi
+    icd32=$(ls /usr/lib/i386-linux-gnu/libvulkan_*.so 2>/dev/null | xargs -r -n1 basename |
+            sed 's/^libvulkan_//;s/\.so$//' | paste -sd,)
+    nv64=$(dpkg -l 'libnvidia-gl-*' 2>/dev/null |
+            awk '/^ii/{split($2,a,":"); if (a[2]!="i386") {print a[1]; exit}}')
+    [ -e /usr/lib/i386-linux-gnu/libGLX_nvidia.so.0 ] && icd32="${icd32:+$icd32,}nvidia"
+    echo "  vulkan    32-bit ICD: ${icd32:-NONE}"
+    if [ -z "$icd32" ]; then
+      echo "  vulkan    no 32-bit driver: sudo apt-get install -y mesa-vulkan-drivers:i386"; fail=1
+    fi
+    if [ -n "$nv64" ] && ! printf '%s' ",$icd32," | grep -q ',nvidia,'; then
+      echo "  vulkan    NVIDIA driver is 64-bit only: sudo apt-get install -y $nv64:i386"; fail=1
+    fi
   fi
   # A Vulkan device answering is a separate question from a 32-bit ICD being installed. vulkan-tools
   # is a probe package, so no vulkaninfo means no line, and vulkaninfo's summary layout varies - the
